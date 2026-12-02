@@ -1,0 +1,15 @@
+# Local Python environment and bytecode
+.venv
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+
+# Collected data and generated outputs
+/dataset/
+/results/
+
+# Common local files
+.DS_Store
+Thumbs.db

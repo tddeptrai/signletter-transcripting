@@ -1,0 +1,125 @@
+import mediapipe as mp
+from pathlib import Path
+import json, os
+import cv2
+import numpy as np
+
+LANDMARK_PATH = Path(__file__).resolve().parent.parent / 'results' / 'landmark'
+ERROR_PATH = Path(__file__).resolve().parent.parent / 'results' / 'errors'
+RESULT_PATH = Path(__file__).resolve().parent.parent / 'results' / 'normalizedlandmark'
+
+
+class Normaliser:
+    def __init__(self):
+        self.coordinates = [{'x':0,'y':0} for i in range(21)]
+        self.alphabet = 'ABCDEFGHIKLMNOPQRSTUVWXY'
+        self.baseVector = [0,0.25]
+    def saveCoordinates(self,coordinates):
+        if len(coordinates) < 21:
+            raise ValueError("missing coords")
+        if len(coordinates) > 21:
+            raise ValueError("more coordinates than expected")
+
+        for i in range(21):
+            savedC = self.coordinates[i]
+            curC = coordinates[i]
+            savedC['x'] , savedC['y'] = curC['x'], curC['y']
+        
+    def processCoordinates(self,char: str, n:int): 
+        if not (0<n<101):
+            raise ValueError('Invalid Index')
+        if char not in self.alphabet:
+            raise ValueError("char not in dataset")   
+        FILE_PATH = LANDMARK_PATH / f'{char}{n:05d}.json'
+        with open(str(FILE_PATH), 'r', encoding='utf-8') as file:
+            data = json.load(file)
+        input_coordinates = data["normalized_landmarks"]
+        self.saveCoordinates(input_coordinates)
+
+    def handAngleFromCoords(self, coordinates):
+        if len(coordinates) != 21:
+            raise ValueError("There must be 21 coordinate points")
+        base = self.coordinates
+        wCoords, mCoords = base[0], base[9]
+        cmp = [mCoords['x'] - wCoords['x'], mCoords['y'] - wCoords['y']]
+        v1 = np.array(self.baseVector)
+        v2 = np.array(cmp)
+
+        dot_product = np.dot(v1, v2)
+        mag1 = np.linalg.norm(v1)
+        mag2 = np.linalg.norm(v2)
+        if mag1 == 0 or mag2 == 0:
+            return 0.0
+            
+        # Calculate cosine and clamp to [-1, 1]
+        cos_angle = dot_product / (mag1 * mag2)
+        cos_angle = np.clip(cos_angle, -1.0, 1.0)
+        
+        # Return angle in radians (or degrees)
+        if cmp[0] > 0:
+            return -np.arccos(cos_angle)
+        return np.arccos(cos_angle)
+        
+
+    def normalizedRotation(self, char:str, n:int):
+        self.processCoordinates(char, n)
+        coords = self.coordinates
+        mx,my = self.coordinates[9]['x'], self.coordinates[9]['y']
+        mult = .25 / (mx**2 + my**2)**(0.5) 
+        angle = self.handAngleFromCoords(coords)
+        cos, sin = np.cos(-angle), np.sin(-angle)
+        newCoords = [{'id': i,'x':0,'y':0} for i in range(21)]
+
+        for i in range(1,21):
+            p = coords[i]
+            newP = newCoords[i]
+            x, y = p['x'], p['y']
+            if x == y == 0:
+                continue
+            newX, newY = x*cos - y*sin, x*sin + y*cos
+            newP['x'], newP['y'] = newX*mult, newY*mult
+        return (newCoords,angle)
+
+    def saveNormalizedRotationJSON(self, char: str, n:int):
+        result, angle = self.normalizedRotation(char, n)
+        if len(result) == 0:
+            file_path = ERROR_PATH / f'{char}{n:05d}.json'
+            data_new = {}
+        else:
+            file_path = RESULT_PATH / f'{char}{n:05d}.json'
+            wrist = result[0]
+            wrist_coords = (wrist['x'], wrist['y'])
+            data_new = {
+                "class" : char,
+                "id": n,
+                "rotated_landmarks":result,
+                "angle": angle
+                }
+            
+        if not os.path.exists(file_path) or os.path.getsize(file_path) == 0:
+            data = {}  # or [] if you expect a list
+        else:
+            with open(file_path, 'r', encoding='utf-8') as f:
+                data = json.load(f)
+
+        data = data_new
+
+        with open(file_path, 'w', encoding='utf-8') as f:
+            json.dump(data, f, indent=4)
+        return (file_path, len(result) > 0)
+
+def testJson():
+    test = Normaliser()
+    test.saveNormalizedRotationJSON('A',2)
+
+if __name__ == '__main__':
+    testJson()
+
+
+
+            
+
+
+
+    
+
