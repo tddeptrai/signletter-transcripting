@@ -8,19 +8,38 @@ RESULT_PATH = Path(__file__).resolve().parent.parent / 'results' / 'landmark'
 ERROR_PATH = Path(__file__).resolve().parent.parent / 'results' / 'errors'
 
 class Landmarker:
-    def __init__(self): 
+    def __init__(self, task_path: Path | None = None, num_hands: int = 2):
+        if task_path is None:
+            task_path = Path(MODEL_PATH)
+        self.task_path = Path(task_path)
+        if not self.task_path.is_file():
+            raise FileNotFoundError(f"MediaPipe task model is missing: {self.task_path}")
+
         self.BaseOptions = mp.tasks.BaseOptions
         self.HandLandmarker = mp.tasks.vision.HandLandmarker
         self.HandLandmarkerOptions = mp.tasks.vision.HandLandmarkerOptions
         self.VisionRunningMode = mp.tasks.vision.RunningMode
 
         self.options = self.HandLandmarkerOptions(
-            base_options= self.BaseOptions(model_asset_path= str(MODEL_PATH)),
+            base_options=self.BaseOptions(model_asset_path=str(self.task_path)),
             running_mode= self.VisionRunningMode.IMAGE,
-            num_hands=2,
+            num_hands=num_hands,
         )
 
         self.landmarker = self.HandLandmarker.create_from_options(self.options)
+
+    def detect_image_path(self, image_path: Path):
+        """Detect hands in an image path and return MediaPipe's landmark lists."""
+        image_path = Path(image_path)
+        if not image_path.is_file():
+            raise FileNotFoundError(f"Could not read image: {image_path}")
+        mp_image = mp.Image.create_from_file(str(image_path))
+        result = self.landmarker.detect(mp_image)
+        return result.hand_landmarks
+
+    def close(self):
+        """Release the MediaPipe landmarker resources."""
+        self.landmarker.close()
         
 
     def generateLandmark(self, char: str, n:int):

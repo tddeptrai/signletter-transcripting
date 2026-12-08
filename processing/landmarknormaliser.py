@@ -3,6 +3,7 @@ from pathlib import Path
 import json, os
 import cv2
 import numpy as np
+import math
 
 LANDMARK_PATH = Path(__file__).resolve().parent.parent / 'results' / 'landmark'
 ERROR_PATH = Path(__file__).resolve().parent.parent / 'results' / 'errors'
@@ -14,6 +15,46 @@ class Normaliser:
         self.coordinates = [{'x':0,'y':0} for i in range(21)]
         self.alphabet = 'ABCDEFGHIKLMNOPQRSTUVWXY'
         self.baseVector = [0,0.25]
+
+    @staticmethod
+    def normalize_landmarks(landmarks):
+        """Convert 21 MediaPipe landmarks into the classifier's 65 features.
+
+        The wrist is moved to the origin, x/y are rotated to align the
+        wrist-to-middle-MCP vector, and all coordinates are scaled by its
+        length. The original image-plane angle is retained as sine and cosine.
+        Returns ``(feature_vector, original_angle_radians)``.
+        """
+        if len(landmarks) != 21:
+            raise ValueError(f"expected 21 hand landmarks, got {len(landmarks)}")
+
+        points = np.asarray(
+            [(point.x, point.y, point.z) for point in landmarks],
+            dtype=np.float64,
+        )
+        points -= points[0]
+
+        direction_x, direction_y = points[9, 0], points[9, 1]
+        scale = math.hypot(direction_x, direction_y)
+        if scale < 1e-8:
+            raise ValueError("wrist and middle-finger MCP are too close to normalize")
+
+        original_angle = math.atan2(-direction_x, direction_y)
+        rotation = -original_angle
+        cosine, sine = math.cos(rotation), math.sin(rotation)
+        x = points[:, 0].copy()
+        y = points[:, 1].copy()
+        points[:, 0] = x * cosine - y * sine
+        points[:, 1] = x * sine + y * cosine
+        points /= scale
+
+        angle_features = np.asarray(
+            [math.sin(original_angle), math.cos(original_angle)],
+            dtype=np.float64,
+        )
+        features = np.concatenate((points.reshape(-1), angle_features))
+        return features, original_angle
+
     def saveCoordinates(self,coordinates):
         if len(coordinates) < 21:
             raise ValueError("missing coords")
