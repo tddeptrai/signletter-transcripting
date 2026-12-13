@@ -51,7 +51,13 @@ python -m processing.landmarkclassifier --classifier mlp --test-id-range 81-100
 
 Available choices are `svm` (default), `rf` (Random Forest), `knn` (K-nearest neighbors), and `mlp` (multilayer perceptron). Training extracts hand landmarks from the dataset, normalizes them, fits the chosen classifier, and evaluates it on the held-out image IDs.
 
-The normalizer produces 65 features: 21 wrist-relative, rotated, and scaled x/y/z landmarks (63 values), plus sine and cosine of the original hand angle (2 values). `landmarkprocessing.py` handles MediaPipe image detection; `landmarknormaliser.py` creates the classifier features.
+The default `--normalizer 2d` keeps the existing 2D rotation transform. To train and evaluate with the 3D palm-facing normalizer instead, add `--normalizer 3d`:
+
+```powershell
+python -m processing.landmarkclassifier --classifier svm --normalizer 3d --test-id-range 81-100
+```
+
+Both normalizers produce 65 features, but the 3D option gives them a different meaning. The model bundle records which normalizer it used, and `--test-dir` automatically applies that normalizer when loading the matching model. `landmarkprocessing.py` handles MediaPipe image detection; the normalizer methods in `landmarkclassifier.py` create classifier features.
 
 `processing` is an importable Python package. For example, other project code can use its shared classes like this:
 
@@ -86,6 +92,12 @@ Run the saved SVM (or replace `svm` with `rf`, `knn`, or `mlp`):
 python -m processing.landmarkclassifier --test-dir my_test_batch --classifier svm
 ```
 
+Use `--normalizer 3d` to select the separately saved 3D model:
+
+```powershell
+python -m processing.landmarkclassifier --test-dir my_test_batch --classifier svm --normalizer 3d
+```
+
 The test run uses the model’s saved confidence threshold by default. Override it with `--confidence-threshold`. To use a model file at another location, pass `--model-path`:
 
 ```powershell
@@ -102,6 +114,7 @@ Trained model bundles are written to `models/`:
 - `static_letter_rf.joblib`
 - `static_letter_knn.joblib`
 - `static_letter_mlp.joblib`
+- `static_letter_3d_svm.joblib`, `static_letter_3d_rf.joblib`, `static_letter_3d_knn.joblib`, `static_letter_3d_mlp.joblib` — models trained with the 3D normalizer.
 
 Each bundle contains the fitted model, its labels and feature format, and the saved confidence threshold. These are the files to point a live webcam tester at. Training reports and batch prediction CSVs remain in `results/classifier/`:
 
@@ -109,5 +122,7 @@ Each bundle contains the fitted model, its labels and feature format, and the sa
 - `confusion_matrix.csv` for SVM, or `confusion_matrix_<classifier>.csv` for other models — labeled confusion matrix, including the `UNCERTAIN` column.
 - `skipped_images.txt` (with a classifier suffix for non-SVM models) — dataset images skipped during landmark extraction.
 - `<test-folder-name>_predictions.csv` — batch predictions, confidence scores, and detection status.
+
+The 3D evaluation artifacts are kept separate, for example `evaluation_3d_svm.txt`, `confusion_matrix_3d_svm.csv`, and `skipped_images_3d_svm.txt`.
 
 The report distinguishes overall accuracy (where `UNCERTAIN` counts as incorrect), accuracy on accepted predictions, and coverage. A precision gain from rejecting uncertain predictions is meaningful only when considered alongside coverage.

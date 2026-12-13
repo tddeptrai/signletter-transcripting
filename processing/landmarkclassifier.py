@@ -40,8 +40,12 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 DATASET_PATH = PROJECT_ROOT / "dataset"
 TASK_PATH = Path(__file__).resolve().parent / "hand_landmarker.task"
 OUTPUT_PATH = PROJECT_ROOT / "results" / "classifier"
+MODEL_PATH = PROJECT_ROOT / "models"
 STATIC_LETTERS = tuple("ABCDEFGHIKLMNOPQRSTUVWXY")
-FEATURE_VERSION = "wrist-relative-rotated-scaled-xyz-plus-angle-sin-cos-v3"
+FEATURE_VERSIONS = {
+    "2d": "wrist-relative-rotated-scaled-xyz-plus-angle-sin-cos-v3",
+    "3d": "wrist-relative-3d-canonical-palm-facing-v1",
+}
 DEFAULT_CONFIDENCE_THRESHOLD = 0.60
 UNCERTAIN_LABEL = "UNCERTAIN"
 UNDETECTED_LABEL = "UNDETECTED"
@@ -70,11 +74,15 @@ class StaticLetterClassifier:
         task_path: Path = TASK_PATH,
         output_path: Path = OUTPUT_PATH,
         letters: tuple[str, ...] = STATIC_LETTERS,
+        normalizer_type: str = "2d",
     ):
         self.dataset_path = Path(dataset_path)
         self.task_path = Path(task_path)
         self.output_path = Path(output_path)
         self.letters = letters
+        if normalizer_type not in FEATURE_VERSIONS:
+            raise ValueError("normalizer_type must be '2d' or '3d'")
+        self.normalizer_type = normalizer_type
         self.model = None
 
     def build_model(self):
@@ -205,6 +213,12 @@ class StaticLetterClassifier:
         features = np.concatenate((points.reshape(-1), angle_features))
         return features, original_angle        
 
+    def normalize_features(self, landmarks) -> tuple[np.ndarray, float]:
+        """Apply the normalizer selected for this classifier instance."""
+        if self.normalizer_type == "3d":
+            return self.normalize_3dhand(landmarks)
+        return self.normalize_hand(landmarks)
+
     def extract_dataset(self):
         """Extract feature vectors and labels from the class-named folders."""
         if not self.task_path.is_file():
@@ -239,7 +253,7 @@ class StaticLetterClassifier:
                         if not result.hand_landmarks:
                             skipped.append(f"{letter}/{image_path.name}: no hand detected")
                             continue
-                        vector, _angle = self.normalize_3dhand(result.hand_landmarks[0])
+                        vector, _angle = self.normalize_features(result.hand_landmarks[0])
                     except (OSError, ValueError, RuntimeError) as exc:
                         skipped.append(f"{letter}/{image_path.name}: {exc}")
                         continue
@@ -304,12 +318,16 @@ class StaticLetterClassifier:
         )
 
         self.output_path.mkdir(parents=True, exist_ok=True)
-        model_path = self.output_path / f"static_letter_{self.classifier_name}.joblib"
+        MODEL_PATH.mkdir(parents=True, exist_ok=True)
+        model_prefix = "_3d" if self.normalizer_type == "3d" else ""
+        model_path = MODEL_PATH / f"static_letter{model_prefix}_{self.classifier_name}.joblib"
         joblib.dump(
             {
                 "classifier": self.model,
                 "labels": list(self.letters),
-                "feature_version": FEATURE_VERSION,
+                "normalizer_type": self.normalizer_type,
+                "classifier_name": self.classifier_name,
+                "feature_version": FEATURE_VERSIONS[self.normalizer_type],
                 "feature_count": int(x_all.shape[1]),
                 "confidence_threshold": confidence_threshold,
             },
@@ -347,7 +365,10 @@ class StaticLetterClassifier:
             for count, supposed, predicted in confusion_pairs[:10]
         ] or ["None; all evaluated samples were classified correctly."]
 
-        report_suffix = "" if self.classifier_name == "svm" else f"_{self.classifier_name}"
+        if self.normalizer_type == "3d":
+            report_suffix = f"_3d_{self.classifier_name}"
+        else:
+            report_suffix = "" if self.classifier_name == "svm" else f"_{self.classifier_name}"
         matrix_csv_path = self.output_path / f"confusion_matrix{report_suffix}.csv"
         with matrix_csv_path.open("w", newline="", encoding="utf-8") as matrix_file:
             writer = csv.writer(matrix_file)
@@ -364,6 +385,7 @@ class StaticLetterClassifier:
         report_path.write_text(
             "Held-out image ID range: "
             f"{start_id}-{end_id}\n"
+            f"Normalizer: {self.normalizer_type}\n"
             f"Training examples: {len(y_train)}\n"
             f"Test examples: {len(y_test)}\n"
             f"Skipped images: {len(skipped)}\n"
@@ -401,7 +423,7 @@ class StaticLetterClassifier:
     def test_trained_model(
         self,
         test_path: Path,
-        model_path: Path = OUTPUT_PATH / "static_letter_svm.joblib",
+        model_path: Path = MODEL_PATH / "static_letter_svm.joblib",
         confidence_threshold: float | None = None,
     ) -> None:
         """Run a saved model over a batch; score it when folder labels are present.
@@ -418,11 +440,16 @@ class StaticLetterClassifier:
             raise FileNotFoundError(f"Trained model was not found: {model_path}")
 
         bundle = joblib.load(model_path)
-        if bundle.get("feature_version") != FEATURE_VERSION:
+        normalizer_type = bundle.get("normalizer_type", "2d")
+        if normalizer_type not in FEATURE_VERSIONS:
+            raise ValueError(f"Unknown normalizer in saved model: {normalizer_type}")
+        if bundle.get("feature_version") != FEATURE_VERSIONS[normalizer_type]:
             raise ValueError(
                 "The saved model uses a different feature format. "
                 "Retrain it with the current classifier before testing."
             )
+        self.normalizer_type = normalizer_type
+        saved_classifier_name = bundle.get("classifier_name", self.classifier_name)
         model = bundle["classifier"]
         expected_feature_count = int(bundle["feature_count"])
         if confidence_threshold is None:
@@ -475,7 +502,7 @@ class StaticLetterClassifier:
                             scored_predictions.append(UNDETECTED_LABEL)
                         continue
 
-                    features, _angle = self.normalize_hand(result.hand_landmarks[0])
+                    features, _angle = self.normalize_features(result.hand_landmarks[0])
                     if features.size != expected_feature_count:
                         raise ValueError(
                             f"expected {expected_feature_count} features, got {features.size}"
@@ -509,7 +536,12 @@ class StaticLetterClassifier:
             landmarker.close()
 
         self.output_path.mkdir(parents=True, exist_ok=True)
-        csv_path = self.output_path / f"{test_path.name}_predictions.csv"
+        prediction_suffix = (
+            f"_3d_{saved_classifier_name}"
+            if normalizer_type == "3d"
+            else ("" if saved_classifier_name == "svm" else f"_{saved_classifier_name}")
+        )
+        csv_path = self.output_path / f"{test_path.name}_predictions{prediction_suffix}.csv"
         with csv_path.open("w", newline="", encoding="utf-8") as output_file:
             writer = csv.DictWriter(
                 output_file,
@@ -620,6 +652,12 @@ def main() -> None:
         help="classifier to train, or saved classifier to use with --test-dir",
     )
     parser.add_argument(
+        "--normalizer",
+        choices=("2d", "3d"),
+        default="2d",
+        help="landmark normalizer to use; 2d is the default",
+    )
+    parser.add_argument(
         "--confidence-threshold",
         type=float,
         default=None,
@@ -630,8 +668,11 @@ def main() -> None:
     )
     args = parser.parse_args()
     if args.test_dir is not None:
-        classifier = StaticLetterClassifier()
-        model_path = args.model_path or OUTPUT_PATH / f"static_letter_{args.classifier}.joblib"
+        classifier = StaticLetterClassifier(normalizer_type=args.normalizer)
+        normalizer_prefix = "_3d" if args.normalizer == "3d" else ""
+        model_path = args.model_path or MODEL_PATH / (
+            f"static_letter{normalizer_prefix}_{args.classifier}.joblib"
+        )
         classifier.test_trained_model(
             args.test_dir,
             model_path,
@@ -644,7 +685,7 @@ def main() -> None:
             "knn": KNNClassifier,
             "mlp": LandmarkMLPClassifier,
         }
-        classifier = classifier_classes[args.classifier]()
+        classifier = classifier_classes[args.classifier](normalizer_type=args.normalizer)
         classifier.train_and_evaluate(
             args.test_id_range,
             DEFAULT_CONFIDENCE_THRESHOLD
