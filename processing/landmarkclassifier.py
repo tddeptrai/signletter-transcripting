@@ -1,15 +1,15 @@
 """Extract hand features, train a letter classifier, and evaluate a held-out session.
 
 Example (only if IDs 81-100 are one separate capture session for every letter):
-    python processing/landmarkclassifier.py --test-id-range 81-100
+    python -m processing.landmarkclassifier --test-id-range 81-100
 
 Test a saved model on a batch laid out as test_batch/A/*.jpg, test_batch/B/*.jpg:
-    python processing/landmarkclassifier.py --test-dir test_batch
+    python -m processing.landmarkclassifier --test-dir test_batch
 
 Train alternative classifiers on the same split:
-    python processing/landmarkclassifier.py --classifier rf --test-id-range 91-100
-    python processing/landmarkclassifier.py --classifier knn --test-id-range 91-100
-    python processing/landmarkclassifier.py --classifier mlp --test-id-range 91-100
+    python -m processing.landmarkclassifier --classifier rf --test-id-range 91-100
+    python -m processing.landmarkclassifier --classifier knn --test-id-range 91-100
+    python -m processing.landmarkclassifier --classifier mlp --test-id-range 91-100
 
 The input features are normalized MediaPipe x/y/z landmarks (wrist-relative,
 rotated in the image plane using wrist-to-middle-MCP direction, and scaled by
@@ -21,9 +21,11 @@ from __future__ import annotations
 
 import argparse
 import csv
+import math
 from pathlib import Path
 
 import joblib
+import mediapipe as mp
 import numpy as np
 from sklearn.metrics import accuracy_score, classification_report, confusion_matrix, precision_score
 from sklearn.neighbors import KNeighborsClassifier
@@ -32,13 +34,6 @@ from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.svm import SVC
-
-try:
-    from .landmarknormaliser import Normaliser
-    from .landmarkprocessing import Landmarker
-except ImportError:  # Support running this file directly as a script.
-    from landmarknormaliser import Normaliser
-    from landmarkprocessing import Landmarker
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -81,7 +76,6 @@ class StaticLetterClassifier:
         self.output_path = Path(output_path)
         self.letters = letters
         self.model = None
-        self.normaliser = Normaliser()
 
     def build_model(self):
         """Build the default scaled RBF SVM."""
@@ -112,6 +106,105 @@ class StaticLetterClassifier:
         predictions = np.where(confidence >= threshold, best_labels, UNCERTAIN_LABEL)
         return predictions, confidence
 
+    @staticmethod
+    def normalize_hand(landmarks) -> tuple[np.ndarray, float]:
+        """Return 65 features and the original angle relative to the +y axis.
+
+        Landmark 0 is the wrist and landmark 9 is the middle-finger MCP joint.
+        Translation, in-plane rotation, and scale are normalized consistently.
+        The normalized x/y/z points contribute 63 values; sine and cosine of
+        the original angle contribute the final two values.
+        """
+        if len(landmarks) != 21:
+            raise ValueError(f"expected 21 hand landmarks, got {len(landmarks)}")
+
+        points = np.asarray(
+            [(point.x, point.y, point.z) for point in landmarks],
+            dtype=np.float64,
+        )
+        points -= points[0]
+
+        direction_x, direction_y = points[9, 0], points[9, 1]
+        scale = math.hypot(direction_x, direction_y)
+        if scale < 1e-8:
+            raise ValueError("wrist and middle-finger MCP are too close to normalize")
+
+        # In image coordinates, +y points down. A hand pointing right therefore
+        # has a negative angle relative to +y, matching the normalizer convention.
+        original_angle = math.atan2(-direction_x, direction_y)
+        rotation = -original_angle
+        cosine, sine = math.cos(rotation), math.sin(rotation)
+        x = points[:, 0].copy()
+        y = points[:, 1].copy()
+        points[:, 0] = x * cosine - y * sine
+        points[:, 1] = x * sine + y * cosine
+        points /= scale
+
+        angle_features = np.asarray(
+            [math.sin(original_angle), math.cos(original_angle)],
+            dtype=np.float64,
+        )
+        return np.concatenate((points.reshape(-1), angle_features)), original_angle
+
+    @staticmethod
+    def normalize_3dhand(landmarks) -> tuple[np.ndarray, float]:
+        if len(landmarks) != 21:
+            raise ValueError(f"expected 21 hand landmarks, got {len(landmarks)}")
+
+        points = np.asarray(
+            [(point.x, point.y, point.z) for point in landmarks],
+            dtype=np.float64,
+        )
+        points -= points[0]
+
+        direction_x, direction_y = points[9, 0], points[9, 1]
+        scale = float(np.linalg.norm(points[9]))
+        if scale < 1e-8:
+            raise ValueError("wrist and middle-finger MCP are too close to normalize")
+
+        original_angle = math.atan2(-direction_x, direction_y)
+        rotation = -original_angle
+        cosine, sine = math.cos(rotation), math.sin(rotation)
+        x = points[:, 0].copy()
+        y = points[:, 1].copy()
+        points[:, 0] = x * cosine - y * sine
+        points[:, 1] = x * sine + y * cosine
+
+        direction_y, direction_z = points[9, 1], points[9, 2]
+        scale = math.hypot(direction_y, direction_z)
+        if scale < 1e-8:
+            raise ValueError("wrist and middle-finger MCP are too close to normalize")
+
+        rotation = -math.atan2(direction_z, direction_y)
+        c, s = math.cos(rotation), math.sin(rotation)
+        y = points[:, 1].copy()
+        z = points[:, 2].copy()
+        points[:, 1] = y * c - z * s
+        points[:, 2] = y * s + z * c
+        points /= scale
+
+        long_axis = points[9] - points[0]
+        palm_width = points[17] - points[5]
+        palm_normal = np.cross(palm_width, long_axis)
+        direction_x, direction_z = float(palm_normal[0]), float(palm_normal[2])
+        if math.hypot(direction_x, direction_z) < 1e-8:
+            raise ValueError("palm normal is too small to determine hand orientation")
+
+        # Rotate the palm normal in XZ onto -Z, MediaPipe's camera-facing side.
+        rotation = math.atan2(-direction_x, -direction_z)
+        cosine, sine = math.cos(rotation), math.sin(rotation)
+        x = points[:, 0].copy()
+        z = points[:, 2].copy()
+        points[:, 0] = x * cosine - z * sine
+        points[:, 2] = x * sine + z * cosine
+
+        angle_features = np.asarray(
+            [math.sin(original_angle), math.cos(original_angle)],
+            dtype=np.float64,
+        )
+        features = np.concatenate((points.reshape(-1), angle_features))
+        return features, original_angle        
+
     def extract_dataset(self):
         """Extract feature vectors and labels from the class-named folders."""
         if not self.task_path.is_file():
@@ -123,7 +216,12 @@ class StaticLetterClassifier:
         if missing_folders:
             raise FileNotFoundError(f"Missing dataset folders: {', '.join(missing_folders)}")
 
-        landmarker = Landmarker(task_path=self.task_path, num_hands=1)
+        options = mp.tasks.vision.HandLandmarkerOptions(
+            base_options=mp.tasks.BaseOptions(model_asset_path=str(self.task_path)),
+            running_mode=mp.tasks.vision.RunningMode.IMAGE,
+            num_hands=1,
+        )
+        landmarker = mp.tasks.vision.HandLandmarker.create_from_options(options)
 
         features: list[np.ndarray] = []
         labels: list[str] = []
@@ -136,11 +234,12 @@ class StaticLetterClassifier:
                 for image_path in image_paths:
                     try:
                         sample_id = int(image_path.stem)
-                        hands = landmarker.detect_image_path(image_path)
-                        if not hands:
+                        image = mp.Image.create_from_file(str(image_path))
+                        result = landmarker.detect(image)
+                        if not result.hand_landmarks:
                             skipped.append(f"{letter}/{image_path.name}: no hand detected")
                             continue
-                        vector, _angle = self.normaliser.normalize_landmarks(hands[0])
+                        vector, _angle = self.normalize_3dhand(result.hand_landmarks[0])
                     except (OSError, ValueError, RuntimeError) as exc:
                         skipped.append(f"{letter}/{image_path.name}: {exc}")
                         continue
@@ -247,20 +346,6 @@ class StaticLetterClassifier:
             f"({supposed}, {predicted}): {count}"
             for count, supposed, predicted in confusion_pairs[:10]
         ] or ["None; all evaluated samples were classified correctly."]
-        misclassified_letters = []
-        for letter in self.letters:
-            row = matrix[row_index[letter]]
-            total = int(row.sum())
-            errors = total - int(row[column_index[letter]])
-            if errors:
-                misclassified_letters.append((errors, total, letter))
-        misclassified_letters.sort(
-            key=lambda item: (-item[0], -(item[0] / item[1]), item[2])
-        )
-        misclassified_lines = [
-            f"{letter}: {errors}/{total} wrong ({errors / total:.1%})"
-            for errors, total, letter in misclassified_letters[:10]
-        ] or ["None; all evaluated samples were classified correctly."]
 
         report_suffix = "" if self.classifier_name == "svm" else f"_{self.classifier_name}"
         matrix_csv_path = self.output_path / f"confusion_matrix{report_suffix}.csv"
@@ -292,9 +377,7 @@ class StaticLetterClassifier:
             "Confusion matrix (true rows, predicted columns; UNCERTAIN is a reject):\n"
             f"{chr(10).join(matrix_lines)}\n\n"
             "Most common confusions (supposed_char, predicted_char; count):\n"
-            f"{chr(10).join(confusion_lines)}\n\n"
-            "Most commonly misclassified actual letters (wrong/total):\n"
-            f"{chr(10).join(misclassified_lines)}\n",
+            f"{chr(10).join(confusion_lines)}\n",
             encoding="utf-8",
         )
         skipped_path = self.output_path / f"skipped_images{report_suffix}.txt"
@@ -357,7 +440,12 @@ class StaticLetterClassifier:
         if not image_paths:
             raise FileNotFoundError(f"No JPG or PNG images found under: {test_path}")
 
-        landmarker = Landmarker(task_path=self.task_path, num_hands=1)
+        options = mp.tasks.vision.HandLandmarkerOptions(
+            base_options=mp.tasks.BaseOptions(model_asset_path=str(self.task_path)),
+            running_mode=mp.tasks.vision.RunningMode.IMAGE,
+            num_hands=1,
+        )
+        landmarker = mp.tasks.vision.HandLandmarker.create_from_options(options)
         rows: list[dict[str, str]] = []
         scored_labels: list[str] = []
         scored_predictions: list[str] = []
@@ -372,8 +460,9 @@ class StaticLetterClassifier:
                     true_label = test_path.name
 
                 try:
-                    hands = landmarker.detect_image_path(image_path)
-                    if not hands:
+                    image = mp.Image.create_from_file(str(image_path))
+                    result = landmarker.detect(image)
+                    if not result.hand_landmarks:
                         rows.append({
                             "image": str(relative_path),
                             "true_label": true_label or "",
@@ -386,7 +475,7 @@ class StaticLetterClassifier:
                             scored_predictions.append(UNDETECTED_LABEL)
                         continue
 
-                    features, _angle = self.normaliser.normalize_landmarks(hands[0])
+                    features, _angle = self.normalize_hand(result.hand_landmarks[0])
                     if features.size != expected_feature_count:
                         raise ValueError(
                             f"expected {expected_feature_count} features, got {features.size}"

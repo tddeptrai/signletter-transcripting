@@ -123,7 +123,7 @@ class Landmarker:
             json.dump(data, f, indent=4)
         return (file_path, len(result.hand_landmarks) > 0)
 
-    def isDataValid(self, char: str, n:int):
+    def testDataValid(self, char: str, n:int):
         result = self.generateLandmark(char, n)
         return len(result.hand_landmarks) > 0
 
@@ -137,7 +137,7 @@ def testDataSet():
     for char in alphabet:
         print(f'testing {char}')
         for i in range(1,101):
-            if not test.isDataValid(char, i):
+            if not test.testDataValid(char, i):
                 invalid_data.append(f'{char}{i:05d} ')
     invalid_data_str = ''.join(invalid_data)
 
@@ -152,4 +152,4 @@ def testJSONOutput():
     test = Landmarker()
     test.generateLandmarkJSON('A',2)
 if __name__ == '__main__':
-    testJSONOutput()
+    testOutputCoordinates()

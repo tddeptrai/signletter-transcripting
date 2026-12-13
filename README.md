@@ -38,25 +38,32 @@ Use the same ID range to represent the same capture session across letters. For 
 Run from the project root. For example, train the default SVM and evaluate IDs `81`–`100`:
 
 ```powershell
-python processing\landmarkclassifier.py --test-id-range 81-100
+python -m processing.landmarkclassifier --test-id-range 81-100
 ```
 
 Choose another classifier with `--classifier`:
 
 ```powershell
-python processing\landmarkclassifier.py --classifier rf --test-id-range 81-100
-python processing\landmarkclassifier.py --classifier knn --test-id-range 81-100
-python processing\landmarkclassifier.py --classifier mlp --test-id-range 81-100
+python -m processing.landmarkclassifier --classifier rf --test-id-range 81-100
+python -m processing.landmarkclassifier --classifier knn --test-id-range 81-100
+python -m processing.landmarkclassifier --classifier mlp --test-id-range 81-100
 ```
 
 Available choices are `svm` (default), `rf` (Random Forest), `knn` (K-nearest neighbors), and `mlp` (multilayer perceptron). Training extracts hand landmarks from the dataset, normalizes them, fits the chosen classifier, and evaluates it on the held-out image IDs.
 
 The normalizer produces 65 features: 21 wrist-relative, rotated, and scaled x/y/z landmarks (63 values), plus sine and cosine of the original hand angle (2 values). `landmarkprocessing.py` handles MediaPipe image detection; `landmarknormaliser.py` creates the classifier features.
 
+`processing` is an importable Python package. For example, other project code can use its shared classes like this:
+
+```python
+from processing import Landmarker, Normaliser
+from processing.landmarkclassifier import StaticLetterClassifier, RFClassifier
+```
+
 The default confidence threshold is `0.60`. Predictions below it are reported as `UNCERTAIN`. You can set a different threshold, for example:
 
 ```powershell
-python processing\landmarkclassifier.py --classifier svm --test-id-range 81-100 --confidence-threshold 0.70
+python -m processing.landmarkclassifier --classifier svm --test-id-range 81-100 --confidence-threshold 0.70
 ```
 
 A higher threshold may improve precision among accepted predictions while reducing coverage. Tune it on validation data, not repeatedly against the final held-out test set.
@@ -76,22 +83,28 @@ my_test_batch/
 Run the saved SVM (or replace `svm` with `rf`, `knn`, or `mlp`):
 
 ```powershell
-python processing\landmarkclassifier.py --test-dir my_test_batch --classifier svm
+python -m processing.landmarkclassifier --test-dir my_test_batch --classifier svm
 ```
 
 The test run uses the model’s saved confidence threshold by default. Override it with `--confidence-threshold`. To use a model file at another location, pass `--model-path`:
 
 ```powershell
-python processing\landmarkclassifier.py --test-dir my_test_batch --classifier rf --model-path path\to\static_letter_rf.joblib
+python -m processing.landmarkclassifier --test-dir my_test_batch --classifier rf --model-path path\to\static_letter_rf.joblib
 ```
 
 A flat folder of images is also accepted; it produces predictions but cannot calculate accuracy without labels. If MediaPipe cannot find a hand, the prediction is `UNDETECTED`. Low-confidence hand predictions are `UNCERTAIN`.
 
 ## Output files
 
-Training artifacts are written to `results/classifier/`:
+Trained model bundles are written to `models/`:
 
-- `static_letter_<classifier>.joblib` — trained model, labels, feature format, and saved confidence threshold.
+- `static_letter_svm.joblib`
+- `static_letter_rf.joblib`
+- `static_letter_knn.joblib`
+- `static_letter_mlp.joblib`
+
+Each bundle contains the fitted model, its labels and feature format, and the saved confidence threshold. These are the files to point a live webcam tester at. Training reports and batch prediction CSVs remain in `results/classifier/`:
+
 - `evaluation.txt` for SVM, or `evaluation_<classifier>.txt` for other models — held-out metrics and common confusions.
 - `confusion_matrix.csv` for SVM, or `confusion_matrix_<classifier>.csv` for other models — labeled confusion matrix, including the `UNCERTAIN` column.
 - `skipped_images.txt` (with a classifier suffix for non-SVM models) — dataset images skipped during landmark extraction.
