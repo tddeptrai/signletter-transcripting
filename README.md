@@ -106,6 +106,24 @@ python -m processing.landmarkclassifier --test-dir my_test_batch --classifier rf
 
 A flat folder of images is also accepted; it produces predictions but cannot calculate accuracy without labels. If MediaPipe cannot find a hand, the prediction is `UNDETECTED`. Low-confidence hand predictions are `UNCERTAIN`.
 
+## Live webcam testing
+
+Choose the saved classifier and normalizer from the command line. The defaults are SVM and 2D:
+
+```powershell
+python livetesting\livestatictest.py
+python livetesting\livestatictest.py --classifier rf
+python livetesting\livestatictest.py --classifier mlp --normalizer 3d
+```
+
+The script loads the matching `.joblib` bundle from `models/`, uses the normalizer recorded with that model, and applies its saved confidence threshold. Override the threshold or webcam index if needed:
+
+```powershell
+python livetesting\livestatictest.py --classifier svm --normalizer 3d --confidence-threshold 0.75 --camera 1
+```
+
+Press `Q` to close the webcam window. Use `--model-path` to load a model from a different location.
+
 ## Output files
 
 Trained model bundles are written to `models/`:

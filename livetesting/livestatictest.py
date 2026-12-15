@@ -44,6 +44,8 @@ cap = cv2.VideoCapture(0)
 normaliser = Normaliser()
 last_timestamp_ms = -1
 cur_handlandmarks = 0
+
+
 base_model = MODEL_FILES['svm']
 model_bundle = joblib.load(str(base_model))
 loaded_model = model_bundle["classifier"]

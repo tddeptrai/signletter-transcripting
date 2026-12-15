@@ -8,7 +8,12 @@ RESULT_PATH = Path(__file__).resolve().parent.parent / 'results' / 'landmark'
 ERROR_PATH = Path(__file__).resolve().parent.parent / 'results' / 'errors'
 
 class Landmarker:
-    def __init__(self, task_path: Path | None = None, num_hands: int = 2):
+    def __init__(self, task_path: Path | None = None, num_hands: int = 2, video: bool = False):
+        """Create a hand landmarker.
+
+        With ``video=True`` MediaPipe runs in VIDEO mode, which tracks the hand
+        across frames; use ``detect_video_frame`` with increasing timestamps.
+        """
         if task_path is None:
             task_path = Path(MODEL_PATH)
         self.task_path = Path(task_path)
@@ -22,7 +27,7 @@ class Landmarker:
 
         self.options = self.HandLandmarkerOptions(
             base_options=self.BaseOptions(model_asset_path=str(self.task_path)),
-            running_mode= self.VisionRunningMode.IMAGE,
+            running_mode=self.VisionRunningMode.VIDEO if video else self.VisionRunningMode.IMAGE,
             num_hands=num_hands,
         )
 
@@ -36,6 +41,16 @@ class Landmarker:
         mp_image = mp.Image.create_from_file(str(image_path))
         result = self.landmarker.detect(mp_image)
         return result.hand_landmarks
+
+    def detect_video_frame(self, frame_bgr, timestamp_ms: int):
+        """Detect hands in one BGR video frame (VIDEO mode only).
+
+        ``timestamp_ms`` must increase on every call. Returns the full
+        MediaPipe result, including world landmarks and handedness.
+        """
+        frame_rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
+        mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=frame_rgb)
+        return self.landmarker.detect_for_video(mp_image, int(timestamp_ms))
 
     def close(self):
         """Release the MediaPipe landmarker resources."""

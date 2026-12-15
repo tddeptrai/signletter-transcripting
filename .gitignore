@@ -8,6 +8,7 @@ __pycache__/
 
 # Collected data and generated outputs
 /dataset/
+/dataset_dynamic/
 /results/
 
 # Common local files
