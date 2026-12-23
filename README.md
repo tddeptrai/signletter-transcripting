@@ -1,12 +1,68 @@
-# Sign Letter Recognition
+# Sign Letter Transcripting
 
-This project recognizes **static handshapes for ASL letters** from images. It uses MediaPipe Hand Landmarker to find a hand, normalizes the hand landmarks, and feeds the resulting features to a scikit-learn classifier.
+Recognises ASL fingerspelling letters from a webcam. MediaPipe Hand Landmarker
+finds the hand's 21 landmarks, the landmarks are normalised so position, size
+and rotation don't matter, and a scikit-learn classifier names the letter.
 
-The static classifier includes 24 letters. `J` and `Z` are excluded because they require movement and are not included in this image-based model.
+The project has two parts:
+
+- **Static letters:** 24 letters recognised from a single frame. `J` and `Z`
+  are left out because they need movement. Data collection, training,
+  evaluation and live webcam testing all work.
+- **Motion clips:** tools to record short landmark clips (for J, Z and the
+  transitions between letters), check their quality, and label frame by frame
+  which letter is signed where. This is the data for recognising continuous
+  spelling.
+
+## How it works
+
+```text
+webcam / image
+   │
+   ▼
+MediaPipe Hand Landmarker          21 points × (x, y, z)
+   │
+   ▼
+normaliser (2D or 3D)              65 features, independent of position/size/rotation
+   │
+   ▼
+classifier (SVM, RF, KNN or MLP)   letter + confidence, or UNCERTAIN
+```
+
+Two normalisers are available:
+
+- **2D:** moves the wrist to the origin, rotates in the image plane so the
+  wrist → middle-finger knuckle points the same way, scales by that length,
+  and keeps the original angle as sin/cos.
+- **3D:** also rotates in depth so the palm faces the camera.
+
+Both give 65 features. Each saved model records which normaliser it was
+trained with.
+
+## Project layout
+
+```text
+datacollection/
+  collect.py          capture letter images, or motion clips (--mode clip)
+  checkclips.py       summarise, replay and overlay recorded clips
+  replay.py           frame-by-frame review and letter labelling of clips
+  README.md           full guide to collecting, checking and labelling
+processing/
+  landmarkprocessing.py   MediaPipe wrapper (Landmarker), image and video mode
+  landmarknormaliser.py   Normaliser: 2D / 3D landmark normalisation
+  landmarkclassifier.py   train, evaluate and batch-test the static classifiers
+  hand_landmarker.task    MediaPipe hand model
+livetesting/
+  livestatictest.py   live webcam letter predictions
+models/               trained classifier bundles (.joblib)
+dataset/              letter images: dataset/<LETTER>/00001.jpg   (not in git)
+dataset_dynamic/      motion clips: 00001.npz/.mp4/.segments.csv  (not in git)
+results/              evaluation reports, confusion matrices, predictions
+```
 
 ## Setup (Windows PowerShell)
 
-From the project root, create and activate the virtual environment, then install the dependencies:
+From the project root:
 
 ```powershell
 py -m venv .venv
@@ -15,132 +71,160 @@ python -m pip install --upgrade pip
 pip install -r requirements.txt
 ```
 
-If PowerShell blocks activation, use `\.venv\Scripts\python.exe` in place of `python` in the commands below.
+If PowerShell blocks activation, use `.\.venv\Scripts\python.exe` in place of
+`python` in the commands below.
 
-## Dataset layout
+## Quick start
 
-Put JPG images in one folder per static letter. The image filename must be a numeric ID, padded to five digits:
+```powershell
+# 1. Collect images of a letter (SPACE saves, Q quits)
+python datacollection\collect.py --label A
+
+# 2. Train and evaluate (hold out one capture session, here image IDs 161-200)
+python -m processing.landmarkclassifier --normalizer 3d --test-id-range 161-200
+
+# 3. Try it live
+python livetesting\livestatictest.py
+```
+
+For motion clips:
+
+```powershell
+python datacollection\collect.py --mode clip              # record clips
+python datacollection\checkclips.py                       # check their quality
+python datacollection\replay.py --unlabeled               # label them
+```
+
+## Static letters
+
+### Dataset layout
+
+One folder per letter, with numeric, five-digit file names:
 
 ```text
 dataset/
   A/00001.jpg
   A/00002.jpg
   B/00001.jpg
-  B/00002.jpg
   ...
-  Y/00100.jpg
 ```
 
-Use the same ID range to represent the same capture session across letters. For example, if IDs `81`–`100` are a separate session, the classifier can hold that range out for evaluation and train on the other IDs. Keeping neighboring or near-duplicate images in both sets can make evaluation look better than performance on new captures.
+Use the same ID range for the same capture session across all letters. Then
+one session can be held out for evaluation (for example `161-200`), which
+avoids near-duplicate images landing in both the training and test sets and
+making results look better than they are on new captures.
+`collect.py --label <LETTER>` numbers the images this way automatically.
 
-## Train and evaluate
-
-Run from the project root. For example, train the default SVM and evaluate IDs `81`–`100`:
+### Train and evaluate
 
 ```powershell
-python -m processing.landmarkclassifier --test-id-range 81-100
+python -m processing.landmarkclassifier --test-id-range 161-200
+python -m processing.landmarkclassifier --classifier mlp --normalizer 3d --test-id-range 161-200
 ```
 
-Choose another classifier with `--classifier`:
+| Option | Choices | Default |
+| --- | --- | --- |
+| `--classifier` | `svm`, `rf` (random forest), `knn`, `mlp` | `svm` |
+| `--normalizer` | `2d`, `3d` | `2d` |
+| `--confidence-threshold` | probability needed to accept a letter | `0.60` |
+
+Training extracts landmarks from every image, normalises them, fits the
+classifier, and evaluates it on the held-out IDs. Predictions below the
+confidence threshold count as `UNCERTAIN`. Tune the threshold on validation
+data, not repeatedly on the final test set.
+
+### Current results
+
+Held-out session: image IDs 161–200 (942 test images, 3,798 training images).
+
+| Model | Normaliser | Accuracy (uncertain = wrong) | Accuracy on accepted | Coverage |
+| --- | --- | --- | --- | --- |
+| SVM | 3D | 86.6% | **97.3%** | 89.1% |
+| MLP | 3D | **87.5%** | 94.5% | 92.6% |
+| SVM | 2D | 85.9% | 95.1% | 90.3% |
+| MLP | 2D | 86.6% | 94.2% | 91.9% |
+| KNN | 3D | 81.9% | 87.1% | 94.0% |
+| KNN | 2D | 78.6% | 83.9% | 93.6% |
+| RF | 3D | 66.2% | 96.6% | 68.6% |
+| RF | 2D | 58.6% | 96.5% | 60.7% |
+
+- **Accuracy (uncertain = wrong):** correct predictions out of all test
+  images.
+- **Accuracy on accepted:** correct out of the predictions that passed the
+  confidence threshold.
+- **Coverage:** the share of predictions that passed.
+
+A higher accepted accuracy only means something next to its coverage: the
+random forests are very precise because they reject a third of the images.
+Full reports and confusion matrices are in `results/classifier/`.
+
+### Test a saved model on a folder of images
 
 ```powershell
-python -m processing.landmarkclassifier --classifier rf --test-id-range 81-100
-python -m processing.landmarkclassifier --classifier knn --test-id-range 81-100
-python -m processing.landmarkclassifier --classifier mlp --test-id-range 81-100
+python -m processing.landmarkclassifier --test-dir my_test_batch --classifier svm --normalizer 3d
 ```
 
-Available choices are `svm` (default), `rf` (Random Forest), `knn` (K-nearest neighbors), and `mlp` (multilayer perceptron). Training extracts hand landmarks from the dataset, normalizes them, fits the chosen classifier, and evaluates it on the held-out image IDs.
+- With letter subfolders (`my_test_batch/A/*.jpg`), it reports accuracy.
+- With a flat folder, it gives predictions only.
+- `UNDETECTED` means MediaPipe found no hand. `UNCERTAIN` means the
+  confidence was below the threshold.
+- `--model-path` loads a model from elsewhere, and `--confidence-threshold`
+  overrides the one saved with the model.
 
-The default `--normalizer 2d` keeps the existing 2D rotation transform. To train and evaluate with the 3D palm-facing normalizer instead, add `--normalizer 3d`:
+### Live webcam test
 
 ```powershell
-python -m processing.landmarkclassifier --classifier svm --normalizer 3d --test-id-range 81-100
+python livetesting\livestatictest.py
 ```
 
-Both normalizers produce 65 features, but the 3D option gives them a different meaning. The model bundle records which normalizer it used, and `--test-dir` automatically applies that normalizer when loading the matching model. `landmarkprocessing.py` handles MediaPipe image detection; the normalizer methods in `landmarkclassifier.py` create classifier features.
+It uses the 3D-normaliser SVM (`models/static_letter_3d_svm.joblib`) on
+camera 0. The preview is mirrored and shows how many hands are detected. The
+predicted letter is printed in the terminal whenever it changes. Press `Q` to
+quit. To use another model or camera, edit `MODEL_FILES` / `cv2.VideoCapture(0)`
+at the top of the script.
 
-`processing` is an importable Python package. For example, other project code can use its shared classes like this:
+### Output files
+
+- `models/static_letter[_3d]_<classifier>.joblib`: the trained model,
+  its labels, feature format, normaliser and confidence threshold.
+- `results/classifier/evaluation[_3d][_<classifier>].txt`: held-out metrics
+  and the most common confusions.
+- `results/classifier/confusion_matrix[_3d][_<classifier>].csv`: the
+  confusion matrix, including an `UNCERTAIN` column.
+- `results/classifier/skipped_images[...].txt`: images where no hand was
+  found.
+- `results/classifier/<test-folder>_predictions.csv`: batch predictions
+  from `--test-dir`.
+
+The SVM files have no classifier suffix (`evaluation.txt`, `evaluation_3d_svm.txt`).
+
+### Using the code from Python
+
+`processing` is a package:
 
 ```python
 from processing import Landmarker, Normaliser
 from processing.landmarkclassifier import StaticLetterClassifier, RFClassifier
 ```
 
-The default confidence threshold is `0.60`. Predictions below it are reported as `UNCERTAIN`. You can set a different threshold, for example:
+## Motion clips
 
-```powershell
-python -m processing.landmarkclassifier --classifier svm --test-id-range 81-100 --confidence-threshold 0.70
-```
+Clips record hand landmarks over time, for the letters a single frame can't
+show (J, Z), double letters, and the transitions between letters. They are
+saved together in `dataset_dynamic/` and labelled afterwards.
 
-A higher threshold may improve precision among accepted predictions while reducing coverage. Tune it on validation data, not repeatedly against the final held-out test set.
+1. **Record** with `collect.py --mode clip`: SPACE starts a countdown, then a
+   1.5 s clip. Clips where the hand is found in under 80% of frames are
+   rejected. A matching `.mp4` is saved for review. `--redo 39` re-records a
+   specific clip and keeps the old one as a backup in
+   `dataset_dynamic_replaced/`.
+2. **Check** with `checkclips.py`: a table of frame count, hand detection,
+   gaps, handedness changes and amount of motion, plus skeleton replay and
+   fingertip-path overlays.
+3. **Label** with `replay.py`: the real video and the landmarks side by side,
+   frame by frame. Mark where each letter starts and ends. Frames outside
+   every segment count as transitions. The static model's suggestions can be
+   copied in and corrected. Labels are saved as `<id>.segments.csv` next to
+   each clip.
 
-## Test a saved model on images
-
-For accuracy metrics, arrange a labeled batch in class subfolders:
-
-```text
-my_test_batch/
-  A/hand_01.jpg
-  A/hand_02.jpg
-  B/hand_01.jpg
-  ...
-```
-
-Run the saved SVM (or replace `svm` with `rf`, `knn`, or `mlp`):
-
-```powershell
-python -m processing.landmarkclassifier --test-dir my_test_batch --classifier svm
-```
-
-Use `--normalizer 3d` to select the separately saved 3D model:
-
-```powershell
-python -m processing.landmarkclassifier --test-dir my_test_batch --classifier svm --normalizer 3d
-```
-
-The test run uses the model’s saved confidence threshold by default. Override it with `--confidence-threshold`. To use a model file at another location, pass `--model-path`:
-
-```powershell
-python -m processing.landmarkclassifier --test-dir my_test_batch --classifier rf --model-path path\to\static_letter_rf.joblib
-```
-
-A flat folder of images is also accepted; it produces predictions but cannot calculate accuracy without labels. If MediaPipe cannot find a hand, the prediction is `UNDETECTED`. Low-confidence hand predictions are `UNCERTAIN`.
-
-## Live webcam testing
-
-Choose the saved classifier and normalizer from the command line. The defaults are SVM and 2D:
-
-```powershell
-python livetesting\livestatictest.py
-python livetesting\livestatictest.py --classifier rf
-python livetesting\livestatictest.py --classifier mlp --normalizer 3d
-```
-
-The script loads the matching `.joblib` bundle from `models/`, uses the normalizer recorded with that model, and applies its saved confidence threshold. Override the threshold or webcam index if needed:
-
-```powershell
-python livetesting\livestatictest.py --classifier svm --normalizer 3d --confidence-threshold 0.75 --camera 1
-```
-
-Press `Q` to close the webcam window. Use `--model-path` to load a model from a different location.
-
-## Output files
-
-Trained model bundles are written to `models/`:
-
-- `static_letter_svm.joblib`
-- `static_letter_rf.joblib`
-- `static_letter_knn.joblib`
-- `static_letter_mlp.joblib`
-- `static_letter_3d_svm.joblib`, `static_letter_3d_rf.joblib`, `static_letter_3d_knn.joblib`, `static_letter_3d_mlp.joblib` — models trained with the 3D normalizer.
-
-Each bundle contains the fitted model, its labels and feature format, and the saved confidence threshold. These are the files to point a live webcam tester at. Training reports and batch prediction CSVs remain in `results/classifier/`:
-
-- `evaluation.txt` for SVM, or `evaluation_<classifier>.txt` for other models — held-out metrics and common confusions.
-- `confusion_matrix.csv` for SVM, or `confusion_matrix_<classifier>.csv` for other models — labeled confusion matrix, including the `UNCERTAIN` column.
-- `skipped_images.txt` (with a classifier suffix for non-SVM models) — dataset images skipped during landmark extraction.
-- `<test-folder-name>_predictions.csv` — batch predictions, confidence scores, and detection status.
-
-The 3D evaluation artifacts are kept separate, for example `evaluation_3d_svm.txt`, `confusion_matrix_3d_svm.csv`, and `skipped_images_3d_svm.txt`.
-
-The report distinguishes overall accuracy (where `UNCERTAIN` counts as incorrect), accuracy on accepted predictions, and coverage. A precision gain from rejecting uncertain predictions is meaningful only when considered alongside coverage.
+All options and keys are in [datacollection/README.md](datacollection/README.md).

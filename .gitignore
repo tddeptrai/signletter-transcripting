@@ -10,6 +10,8 @@ __pycache__/
 /dataset/
 /dataset_dynamic/
 /results/
+/chicagofswild/
+/dataset_dynamic_replaced/
 
 # Common local files
 .DS_Store
