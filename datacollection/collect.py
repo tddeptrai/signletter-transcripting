@@ -4,10 +4,17 @@ Static images (default):
     python datacollection/collect.py --label A
     SPACE saves the hand in the on-screen guide box; Q quits.
 
-Motion clips (for J, Z and the NONE class):
-    python datacollection/collect.py --mode clip --label J
+Motion clips (all saved together in dataset_dynamic/, label them in replay.py):
+    python datacollection/collect.py --mode clip
+    python datacollection/collect.py --mode clip --label J   (optional tag)
     SPACE starts a short countdown, then records one clip of hand landmarks;
     D deletes the last saved clip; Q quits.
+
+Redo specific clips (each new recording replaces that clip ID):
+    python datacollection/collect.py --mode clip --redo 39
+    python datacollection/collect.py --mode clip --redo 39,41,50-52
+    The old .npz/.mp4/.segments.csv are moved to dataset_dynamic_replaced/
+    (a rejected take keeps the old clip). D puts the old clip back.
 """
 
 from __future__ import annotations
@@ -24,6 +31,10 @@ import numpy as np
 ROOT = Path(__file__).resolve().parents[1]
 DATASET_DIR = ROOT / "dataset"
 DYNAMIC_DATASET_DIR = ROOT / "dataset_dynamic"
+# Old versions of re-recorded clips. Kept outside dataset_dynamic so the clip
+# finders (which search it recursively) never pick them up.
+REPLACED_DIR = ROOT / "dataset_dynamic_replaced"
+CLIP_SUFFIXES = (".npz", ".mp4", ".segments.csv")
 NONE_LABEL = "NONE"
 
 HAND_CONNECTIONS = (
@@ -50,6 +61,31 @@ def next_file_number(folder: Path, suffix: str) -> int:
         except ValueError:
             continue
     return max(numbers, default=0) + 1
+
+
+def parse_clip_ids(value: str) -> list[int]:
+    """'39', '39,41' or '50-52' (mixable) -> sorted unique clip IDs."""
+    ids: set[int] = set()
+    try:
+        for part in value.replace(" ", "").split(","):
+            if not part:
+                continue
+            if "-" in part:
+                low, high = (int(x) for x in part.split("-", 1))
+                ids.update(range(min(low, high), max(low, high) + 1))
+            else:
+                ids.add(int(part))
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"bad clip IDs {value!r}: use e.g. 39 or 39,41,50-52")
+    if not ids or min(ids) < 1:
+        raise argparse.ArgumentTypeError("clip IDs start at 1")
+    return sorted(ids)
+
+
+def clip_files(folder: Path, clip_id: int) -> list[Path]:
+    """Existing files that belong to one clip ID."""
+    stem = f"{clip_id:05d}"
+    return [folder / (stem + suffix) for suffix in CLIP_SUFFIXES if (folder / (stem + suffix)).exists()]
 
 
 def put_text(image, text, origin, color=WHITE, scale=0.7):
@@ -190,11 +226,42 @@ def collect_clips(camera, label: str, args) -> int:
     sys.path.insert(0, str(ROOT))
     from processing.landmarkprocessing import Landmarker
 
-    output_dir = DYNAMIC_DATASET_DIR / label
+    output_dir = DYNAMIC_DATASET_DIR
     output_dir.mkdir(parents=True, exist_ok=True)
-    clip_number = next_file_number(output_dir, ".npz")
-    saved_this_run: list[Path] = []
+    # Clip IDs still to re-record (--redo); new IDs are used once it is empty.
+    redo_queue: list[int] = list(args.redo or [])
+    clip_number = redo_queue[0] if redo_queue else next_file_number(output_dir, ".npz")
+    # (path, backups) per saved clip; backups are the replaced files, if any.
+    saved_this_run: list[tuple[Path, list[tuple[Path, Path]]]] = []
     message, message_color, message_until = "", WHITE, 0.0
+
+    old_tags: dict[int, str] = {}
+
+    def tag_for(clip_id: int) -> str:
+        """--label if given; when redoing, otherwise keep the old clip's tag."""
+        if label:
+            return label
+        if clip_id not in old_tags:
+            old_tags[clip_id] = ""
+            old = output_dir / f"{clip_id:05d}.npz"
+            if old.exists():
+                try:
+                    with np.load(old) as data:
+                        old_tags[clip_id] = str(data["label"]) if "label" in data else ""
+                except (OSError, ValueError):
+                    pass
+        return old_tags[clip_id]
+
+    def back_up(clip_id: int) -> list[tuple[Path, Path]]:
+        """Move a clip's current files to REPLACED_DIR. Returns (original, backup)."""
+        moved = []
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        for path in clip_files(output_dir, clip_id):
+            REPLACED_DIR.mkdir(parents=True, exist_ok=True)
+            backup = REPLACED_DIR / f"{path.stem.split('.')[0]}_{stamp}{path.name[5:]}"
+            path.replace(backup)
+            moved.append((path, backup))
+        return moved
 
     landmarker = Landmarker(num_hands=1, video=True)
     start = time.perf_counter()
@@ -206,7 +273,13 @@ def collect_clips(camera, label: str, args) -> int:
     recorder: ClipRecorder | None = None
     frame_size = (0, 0)
 
-    print(f"Collecting motion clips for {label} into {output_dir}")
+    print(f"Collecting motion clips{f' tagged {label}' if label else ''} into {output_dir}")
+    if redo_queue:
+        missing = [i for i in redo_queue if not (output_dir / f"{i:05d}.npz").exists()]
+        print("Redoing clip(s) " + ", ".join(f"{i:05d}" for i in redo_queue)
+              + ". Old files go to " + str(REPLACED_DIR.relative_to(ROOT)) + "/.")
+        if missing:
+            print("Not found, will be recorded fresh: " + ", ".join(f"{i:05d}" for i in missing))
     print(f"SPACE: record a {args.duration:.1f}s clip after a {args.countdown:.1f}s countdown; "
           "D: delete last clip; Q: quit.")
 
@@ -243,22 +316,38 @@ def collect_clips(camera, label: str, args) -> int:
                         print(message)
                     else:
                         path = output_dir / f"{clip_number:05d}.npz"
-                        recorder.save(path, label, clip_number, frame_size)
+                        redoing = bool(redo_queue) and redo_queue[0] == clip_number
+                        tag = tag_for(clip_number) if redoing else label
+                        backups = back_up(clip_number) if redoing else []
+                        recorder.save(path, tag, clip_number, frame_size)
                         if args.save_video:
                             recorder.save_video(path.with_suffix(".mp4"), frame_size)
-                        saved_this_run.append(path)
-                        message = (f"Saved {path.name}: {len(recorder)} frames, "
+                        saved_this_run.append((path, backups))
+                        verb = "Replaced" if backups else "Saved"
+                        message = (f"{verb} {path.name}: {len(recorder)} frames, "
                                    f"hand in {fraction:.0%}")
                         message_color = GREEN
-                        print(f"Saved {path.relative_to(ROOT)} ({len(recorder)} frames, "
-                              f"hand in {fraction:.0%})")
-                        clip_number += 1
+                        print(f"{verb} {path.relative_to(ROOT)} ({len(recorder)} frames, "
+                              f"hand in {fraction:.0%})"
+                              + (" - its old segment labels were moved out too" if any(
+                                  p.name.endswith(".segments.csv") for p, _ in backups) else ""))
+                        if redoing:
+                            redo_queue.pop(0)
+                            if not redo_queue:
+                                print("All requested clips redone; new clips get new IDs now.")
+                        clip_number = (redo_queue[0] if redo_queue
+                                       else next_file_number(output_dir, ".npz"))
                     message_until = now + 2.5
                     recorder = None
 
             preview = frame.copy()
             draw_hand(preview, result)
-            put_text(preview, f"Clip label: {label}   Next ID: {clip_number:05d}", (16, 32), GREEN, 0.8)
+            if redo_queue:
+                left = f"  ({len(redo_queue) - 1} more after)" if len(redo_queue) > 1 else ""
+                put_text(preview, f"REDO clip {clip_number:05d}{left}   tag: {tag_for(clip_number) or '-'}",
+                         (16, 32), YELLOW, 0.8)
+            else:
+                put_text(preview, f"Clip tag: {label or '-'}   Next ID: {clip_number:05d}", (16, 32), GREEN, 0.8)
             if state == "countdown":
                 remaining = args.countdown - (now - state_started)
                 put_text(preview, f"Get ready... {remaining:.1f}", (16, 72), YELLOW, 1.0)
@@ -280,12 +369,23 @@ def collect_clips(camera, label: str, args) -> int:
                 state, state_started = "countdown", now
             if key == ord("d") and state == "idle":
                 if saved_this_run:
-                    path = saved_this_run.pop()
+                    path, backups = saved_this_run.pop()
                     path.unlink(missing_ok=True)
                     path.with_suffix(".mp4").unlink(missing_ok=True)
-                    clip_number = next_file_number(output_dir, ".npz")
-                    message = f"Deleted {path.name}"
-                    print(f"Deleted {path.relative_to(ROOT)}")
+                    if backups:
+                        # Undo a redo: put the old clip back and queue the ID again.
+                        for original, backup in backups:
+                            backup.replace(original)
+                        clip_id = int(path.stem)
+                        if clip_id not in redo_queue:
+                            redo_queue.insert(0, clip_id)
+                        message = f"Restored old {path.name}"
+                        print(f"Restored the old {path.relative_to(ROOT)}")
+                    else:
+                        message = f"Deleted {path.name}"
+                        print(f"Deleted {path.relative_to(ROOT)}")
+                    clip_number = (redo_queue[0] if redo_queue
+                                   else next_file_number(output_dir, ".npz"))
                 else:
                     message = "Nothing saved in this run to delete"
                 message_color, message_until = YELLOW, now + 2.5
@@ -294,8 +394,8 @@ def collect_clips(camera, label: str, args) -> int:
 
 
 def parse_label(parser: argparse.ArgumentParser, raw: str, mode: str) -> str:
-    label = raw.strip().upper()
-    if mode == "clip" and label == NONE_LABEL:
+    label = (raw or "").strip().upper()
+    if mode == "clip" and label in ("", NONE_LABEL):
         return label
     if len(label) != 1 or not label.isalpha():
         allowed = "one letter, such as J, or NONE" if mode == "clip" else "one letter, such as A"
@@ -307,8 +407,10 @@ def main() -> int:
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
-    parser.add_argument("--label", required=True,
-                        help="Letter label, e.g. A; in clip mode NONE is also allowed")
+    parser.add_argument("--label",
+                        help="Letter label, e.g. A (required for images). In clip mode it is "
+                             "optional: a tag stored in the clip (a letter or NONE); every clip "
+                             "goes into dataset_dynamic/ either way")
     parser.add_argument("--mode", choices=("image", "clip"), default="image",
                         help="image: static photos (default); clip: motion landmark clips")
     parser.add_argument("--camera", type=int, default=0, help="Webcam device index (default: 0)")
@@ -319,10 +421,19 @@ def main() -> int:
     parser.add_argument("--min-detected", type=float, default=0.8,
                         help="Clip mode: reject clips where the hand is found in fewer "
                              "than this fraction of frames (default: 0.8)")
-    parser.add_argument("--save-video", action="store_true",
-                        help="Clip mode: also save the mirrored frames as an .mp4 next to the .npz")
+    parser.add_argument("--save-video", action=argparse.BooleanOptionalAction, default=True,
+                        help="Clip mode: also save the mirrored frames as an .mp4 next to the .npz "
+                             "so replay.py can show the real clip (default: on; --no-save-video to skip)")
+    parser.add_argument("--redo", type=parse_clip_ids, metavar="IDS",
+                        help="Clip mode: re-record these clip IDs (e.g. 39 or 39,41,50-52) in order; "
+                             "each new take replaces that clip, and the old files are moved to "
+                             "dataset_dynamic_replaced/. The clip's tag is kept unless --label is given")
     args = parser.parse_args()
 
+    if args.redo and args.mode != "clip":
+        parser.error("--redo only works with --mode clip")
+    if args.mode == "image" and not args.label:
+        parser.error("--label is required in image mode")
     label = parse_label(parser, args.label, args.mode)
     if args.duration <= 0 or args.countdown < 0:
         parser.error("--duration must be positive and --countdown non-negative")

@@ -19,7 +19,7 @@ from processing import (
 MODEL_PATH = PROJECT_ROOT / "models"
 
 MODEL_FILES = {
-    "svm": MODEL_PATH / "static_letter_svm.joblib",
+    "svm": MODEL_PATH / "static_letter_3d_svm.joblib",
     "rf": MODEL_PATH / "static_letter_rf.joblib",
     "knn": MODEL_PATH / "static_letter_knn.joblib",
     "mlp": MODEL_PATH / "static_letter_mlp.joblib",
@@ -73,7 +73,7 @@ with mp.tasks.vision.HandLandmarker.create_from_options(options) as landmarker:
             cur_handlandmarks = len(result.hand_landmarks)
         inputs = []
         for i in range(len(result.hand_landmarks)):
-            feature_vector, angle = normaliser.normalize_landmarks(result.hand_landmarks[i])
+            feature_vector, angle = normaliser.normalize_3d_landmarks(result.hand_landmarks[i])
             inputs.append(feature_vector)
         if len(inputs)> 0:
             predictions = loaded_model.predict(inputs)
